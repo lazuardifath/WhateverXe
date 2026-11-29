@@ -14997,7 +14997,7 @@ void XE::tglEDPS3ClampPort(void *port,uint32_t stage) {
  auto config=*reinterpret_cast<uint32_t **>(p+0x548);
  if(!config || config[0]!=0)return;
  const uint8_t dpRev=p[0x0C],maxRate=p[0x0F],maxLanes=p[0x11];
- const uint8_t tps4Before=p[0xFB];
+ const uint8_t tps4Before=p[0xFB],tps3Before=p[0x12];
  auto &curRate=*reinterpret_cast<uint32_t *>(p+0x128);
  auto &curLanes=*reinterpret_cast<uint32_t *>(p+0x124);
  const uint32_t rateBefore=curRate,lanesBefore=curLanes;
@@ -15013,9 +15013,13 @@ void XE::tglEDPS3ClampPort(void *port,uint32_t stage) {
    p[0x55A]=maxRate;
   }
  }
+ // Match Linux intel_dp_training_pattern / GOP: use TPS2 at RBR/HBR (<=0x0A), reserve TPS3 for HBR2+.
+ if(curRate>0 && curRate<=0x0A && p[0x12]!=0)p[0x12]=0;
  static uint32_t count {};
  const uint32_t c=__sync_add_and_fetch(&count,1);
- uint32_t rec[16] {1,c,stage,dpRev,maxRate,maxLanes,tps4Before,p[0xFB],
+ uint32_t rec[16] {1,c,stage,dpRev,maxRate,maxLanes,
+  static_cast<uint32_t>((tps4Before<<8)|tps3Before),
+  static_cast<uint32_t>((p[0xFB]<<8)|p[0x12]),
   rateBefore,curRate,lanesBefore,curLanes,hasOv,ovRateBefore,ovLanesBefore,p[0x55A]};
  auto root=IORegistryEntry::getRegistryRoot();
  root->setProperty("TGLS3EDPCount",c,32);
@@ -20103,6 +20107,24 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLQuietTrainingCalls",
 		__sync_add_and_fetch(&count, 1), 32);
 	tglObservePath(port, nullptr, 0, true, r, request ? *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(request) + 0x38) : 0, caller);
+	if (port && callbackXE->tglActive && tglEDPS3Enabled()) {
+		auto p = static_cast<uint8_t *>(port);
+		auto config = *reinterpret_cast<uint32_t **>(p + 0x548);
+		auto access = *reinterpret_cast<uint8_t **>(p + 0x578);
+		auto base = access ? *reinterpret_cast<volatile uint8_t **>(access + 0x50) : nullptr;
+		const auto sz = access ? *reinterpret_cast<uint32_t *>(access + 0x60) : 0;
+		if (config && config[0] == 0 && base && sz >= 0x164290) {
+			static const uint32_t regs[] {
+				0x64000,0x60400,0x60540,0x46140,0x46010,0x164280,0x164284,0x164288,
+				0x162100,0x162120,0x162014,0x162028,0x64c00,0x162888,0x162890,0x16289C,
+				0xC7204,0xC8250
+			};
+			uint32_t snap[2 + arrsize(regs)] {1, r};
+			for (unsigned i = 0; i < arrsize(regs); ++i)
+				snap[2 + i] = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLS3WakeRegs", snap, sizeof(snap));
+		}
+	}
 	tglDPCDPublish();
 	return r;
 }
@@ -20650,7 +20672,32 @@ void XE::wrapTGLEnableCombo(void *port) {
 	char key[48]; snprintf(key, sizeof(key), "TGLCombo%uEntry", static_cast<uint32_t>(r[2]));
 	IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	SYSLOG("igfx", "TGL combo ddi=%u absent=%u comp3=%x", static_cast<uint32_t>(r[2]), absent, static_cast<uint32_t>(r[12]));
+	const bool fixIref = !absent && callbackXE->tglActive && tglEDPS3Enabled() &&
+		config && config[0] == 0 && base && size >= 0x162124;
+	uint32_t irefBefore = 0;
+	if (fixIref) {
+		// TGL PRM / Linux icl_combo_phy_init: PHY A is the master Combo PHY on TGL
+		// and requires PORT_COMP_DW8 (0x162120) bit 24 (IREFGEN) set before COMP_INIT.
+		auto dw8 = reinterpret_cast<volatile uint32_t *>(base + 0x162120);
+		irefBefore = *dw8;
+		if (irefBefore != ~0U && !(irefBefore & (1U << 24))) {
+			*dw8 = irefBefore | (1U << 24);
+			(void)*dw8;
+		}
+	}
 	if (!absent) FunctionCast(wrapTGLEnableCombo, callbackXE->orgTGLEnableCombo)(port);
+	if (fixIref) {
+		static uint32_t phyCount {};
+		uint32_t rec[] {
+			1, __sync_add_and_fetch(&phyCount, 1), irefBefore,
+			*reinterpret_cast<volatile uint32_t *>(base + 0x162120),
+			*reinterpret_cast<volatile uint32_t *>(base + 0x162100),
+			*reinterpret_cast<volatile uint32_t *>(base + 0x162014),
+			*reinterpret_cast<volatile uint32_t *>(base + 0x64c00),
+			*reinterpret_cast<volatile uint32_t *>(base + 0x16210c)
+		};
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3ComboPhyA", rec, sizeof(rec));
+	}
 }
 
 void XE::tglObserveEngine(void *power, uint32_t event, bool done, void *caller) {
