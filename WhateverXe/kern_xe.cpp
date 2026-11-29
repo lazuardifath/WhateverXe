@@ -20695,28 +20695,73 @@ void XE::wrapTGLEnableCombo(void *port) {
 	IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	SYSLOG("igfx", "TGL combo ddi=%u absent=%u comp3=%x", static_cast<uint32_t>(r[2]), absent, static_cast<uint32_t>(r[12]));
 	const bool fixIref = !absent && callbackXE->tglActive && tglEDPS3Enabled() &&
-		config && config[0] == 0 && base && size >= 0x162124;
-	uint32_t irefBefore = 0;
+		config && config[0] == 0 && base && size >= 0x162BA4;
+	uint32_t irefBefore = 0, pcs1Before = 0, tx8Before = 0;
+	auto programTGLPhyADCC = [&]() {
+		// TGL PRM (BSpec 49291) / Linux icl_combo_phy_init:
+		// 1) PORT_TX_DW8[31:29]: ODCC_CLK_DIV_SEL=00 (DIV2), ODCC_CLK_SEL=1
+		for (unsigned lane = 0; lane < 4; ++lane) {
+			auto reg = reinterpret_cast<volatile uint32_t *>(base + 0x1628A0 + 0x100 * lane);
+			const auto v = *reg;
+			if (v != ~0U && (v & (7U << 29)) != (1U << 29)) {
+				*reg = (v & ~(7U << 29)) | (1U << 29);
+				(void)*reg;
+			}
+		}
+		auto ln0Tx8 = *reinterpret_cast<volatile uint32_t *>(base + 0x1628A0);
+		if (ln0Tx8 != ~0U && (ln0Tx8 & (7U << 29)) != (1U << 29)) {
+			*reinterpret_cast<volatile uint32_t *>(base + 0x1626A0) = (ln0Tx8 & ~(7U << 29)) | (1U << 29);
+			(void)*reinterpret_cast<volatile uint32_t *>(base + 0x1628A0);
+		}
+		// 2) PORT_PCS_DW1[21:20]: DCC_MODE_SELECT_CONTINUOUS=0b11
+		for (unsigned lane = 0; lane < 4; ++lane) {
+			auto reg = reinterpret_cast<volatile uint32_t *>(base + 0x162804 + 0x100 * lane);
+			const auto v = *reg;
+			if (v != ~0U && (v & (3U << 20)) != (3U << 20)) {
+				*reg = (v & ~(3U << 20)) | (3U << 20);
+				(void)*reg;
+			}
+		}
+		auto ln0Pcs1 = *reinterpret_cast<volatile uint32_t *>(base + 0x162804);
+		if (ln0Pcs1 != ~0U && (ln0Pcs1 & (3U << 20)) != (3U << 20)) {
+			*reinterpret_cast<volatile uint32_t *>(base + 0x162604) = (ln0Pcs1 & ~(3U << 20)) | (3U << 20);
+			(void)*reinterpret_cast<volatile uint32_t *>(base + 0x162804);
+		}
+	};
 	if (fixIref) {
-		// TGL PRM / Linux icl_combo_phy_init: PHY A is the master Combo PHY on TGL
-		// and requires PORT_COMP_DW8 (0x162120) bit 24 (IREFGEN) set before COMP_INIT.
+		pcs1Before = *reinterpret_cast<volatile uint32_t *>(base + 0x162804);
+		tx8Before = *reinterpret_cast<volatile uint32_t *>(base + 0x1628A0);
+		programTGLPhyADCC();
+		// 3) PHY A is the master Combo PHY on TGL and requires PORT_COMP_DW8
+		//    (0x162120) bit 24 (IREFGEN) set before COMP_INIT.
 		auto dw8 = reinterpret_cast<volatile uint32_t *>(base + 0x162120);
 		irefBefore = *dw8;
 		if (irefBefore != ~0U && !(irefBefore & (1U << 24))) {
 			*dw8 = irefBefore | (1U << 24);
 			(void)*dw8;
 		}
+		// 4) PORT_CL_DW5[1:0]: SUS_CLOCK_CONFIG=0b11
+		auto cl5 = reinterpret_cast<volatile uint32_t *>(base + 0x162014);
+		const auto cl5v = *cl5;
+		if (cl5v != ~0U && (cl5v & 3U) != 3U) {
+			*cl5 = cl5v | 3U;
+			(void)*cl5;
+		}
 	}
 	if (!absent) FunctionCast(wrapTGLEnableCombo, callbackXE->orgTGLEnableCombo)(port);
 	if (fixIref) {
+		// Re-verify DCC bits survived donor enableComboPhy.
+		programTGLPhyADCC();
 		static uint32_t phyCount {};
 		uint32_t rec[] {
-			1, __sync_add_and_fetch(&phyCount, 1), irefBefore,
+			2, __sync_add_and_fetch(&phyCount, 1), irefBefore,
 			*reinterpret_cast<volatile uint32_t *>(base + 0x162120),
 			*reinterpret_cast<volatile uint32_t *>(base + 0x162100),
 			*reinterpret_cast<volatile uint32_t *>(base + 0x162014),
 			*reinterpret_cast<volatile uint32_t *>(base + 0x64c00),
-			*reinterpret_cast<volatile uint32_t *>(base + 0x16210c)
+			*reinterpret_cast<volatile uint32_t *>(base + 0x16210c),
+			pcs1Before, *reinterpret_cast<volatile uint32_t *>(base + 0x162804),
+			tx8Before, *reinterpret_cast<volatile uint32_t *>(base + 0x1628A0)
 		};
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3ComboPhyA", rec, sizeof(rec));
 	}
