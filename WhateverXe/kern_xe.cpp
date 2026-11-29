@@ -14991,11 +14991,46 @@ uint32_t XE::wrapTGLPanelPowerSoft(void *controller,uint32_t state) {
  }
  return FunctionCast(wrapTGLPanelPowerSoft,callbackXE->orgTGLPanelPowerSoft)(controller,state);
 }
+static void tglEDPS3CaptureRegs(void *port,const char *propName,uint32_t meta) {
+ if(!port || !propName)return;
+ auto p=static_cast<uint8_t *>(port);
+ auto config=*reinterpret_cast<uint32_t **>(p+0x548);
+ auto access=*reinterpret_cast<uint8_t **>(p+0x578);
+ auto base=access ? *reinterpret_cast<volatile uint8_t **>(access+0x50) : nullptr;
+ const auto sz=access ? *reinterpret_cast<uint32_t *>(access+0x60) : 0;
+ if(!config || config[0]!=0 || !base || sz<0x164290)return;
+ static const uint32_t regs[] {
+  0x64000,0x60400,0x60540,0x60544,0x70008,0x46140,
+  0x51004,0x46010,0x164280,0x164284,0x164288,0x46070,
+  0x45404,0x45454,0x45444,
+  0x64C00,0x162100,0x162104,0x16210C,0x162120,0x162124,0x162128,
+  0x162014,0x162028,0x162030,
+  0x162804,0x162888,0x162890,0x162894,0x162898,0x16289C,0x1628A0,
+  0x162990,0x162A90,0x162B90,
+  0xC7200,0xC7204,0xC8250
+ };
+ uint32_t snap[2+arrsize(regs)] {2,meta};
+ for(unsigned i=0;i<arrsize(regs);++i)
+  snap[2+i]=*reinterpret_cast<volatile uint32_t *>(base+regs[i]);
+ IORegistryEntry::getRegistryRoot()->setProperty(propName,snap,sizeof(snap));
+}
 void XE::tglEDPS3ClampPort(void *port,uint32_t stage) {
  if(!port)return;
  auto p=static_cast<uint8_t *>(port);
  auto config=*reinterpret_cast<uint32_t **>(p+0x548);
  if(!config || config[0]!=0)return;
+ static uint32_t bootCaptured {};
+ if(!bootCaptured) {
+  auto access=*reinterpret_cast<uint8_t **>(p+0x578);
+  auto base=access ? *reinterpret_cast<volatile uint8_t **>(access+0x50) : nullptr;
+  const auto sz=access ? *reinterpret_cast<uint32_t *>(access+0x60) : 0;
+  if(base && sz>=0x164290 &&
+     (*reinterpret_cast<volatile uint32_t *>(base+0x64000)&0x80000000U) &&
+     (*reinterpret_cast<volatile uint32_t *>(base+0x70008)&0x80000000U)) {
+   if(__sync_bool_compare_and_swap(&bootCaptured,0,1))
+    tglEDPS3CaptureRegs(port,"TGLS3BootRegs",stage);
+  }
+ }
  const uint8_t dpRev=p[0x0C],maxRate=p[0x0F],maxLanes=p[0x11];
  const uint8_t tps4Before=p[0xFB],tps3Before=p[0x12];
  auto &curRate=*reinterpret_cast<uint32_t *>(p+0x128);
@@ -20094,7 +20129,10 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		}
 	}
  tglAUXRecord(port,10,false,0,0,0);
-	if (port && callbackXE->tglActive && tglEDPS3Enabled()) tglEDPS3ClampPort(port, 3);
+	if (port && callbackXE->tglActive && tglEDPS3Enabled()) {
+		tglEDPS3ClampPort(port, 3);
+		tglEDPS3CaptureRegs(port, "TGLS3WakePreRegs", 0);
+	}
 	SYSLOG("igfx", "TGL330 port-training enter");
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
@@ -20107,24 +20145,8 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLQuietTrainingCalls",
 		__sync_add_and_fetch(&count, 1), 32);
 	tglObservePath(port, nullptr, 0, true, r, request ? *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(request) + 0x38) : 0, caller);
-	if (port && callbackXE->tglActive && tglEDPS3Enabled()) {
-		auto p = static_cast<uint8_t *>(port);
-		auto config = *reinterpret_cast<uint32_t **>(p + 0x548);
-		auto access = *reinterpret_cast<uint8_t **>(p + 0x578);
-		auto base = access ? *reinterpret_cast<volatile uint8_t **>(access + 0x50) : nullptr;
-		const auto sz = access ? *reinterpret_cast<uint32_t *>(access + 0x60) : 0;
-		if (config && config[0] == 0 && base && sz >= 0x164290) {
-			static const uint32_t regs[] {
-				0x64000,0x60400,0x60540,0x46140,0x46010,0x164280,0x164284,0x164288,
-				0x162100,0x162120,0x162014,0x162028,0x64c00,0x162888,0x162890,0x16289C,
-				0xC7204,0xC8250
-			};
-			uint32_t snap[2 + arrsize(regs)] {1, r};
-			for (unsigned i = 0; i < arrsize(regs); ++i)
-				snap[2 + i] = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
-			IORegistryEntry::getRegistryRoot()->setProperty("TGLS3WakeRegs", snap, sizeof(snap));
-		}
-	}
+	if (port && callbackXE->tglActive && tglEDPS3Enabled())
+		tglEDPS3CaptureRegs(port, "TGLS3WakeRegs", r);
 	tglDPCDPublish();
 	return r;
 }
