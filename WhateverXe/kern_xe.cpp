@@ -14740,8 +14740,23 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
       patcher.clearError();
      }
     }
+    // VESA DP 1.4: only adopt extended receiver caps (0x2200) when base DPCD[0x000E]
+    // bit 7 is set. The donor also jumps on ext DPCD[0x220E] bit 7 at +0x1df8a,
+    // which upgrades DP 1.2 HBR (0x0A) panels with unadvertised 0x2200 regs to HBR2 (0x14).
+    bool extCapFixed=false;
+    const auto dpcdFn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort11getDPCDInfoEv",address,size);
+    patcher.clearError();
+    const uint8_t extBranch[]={0x80,0x7d,0xce,0x00,0x78,0x11,0x48,0xff,0x05,0x6a,0x8c,0x0b,0x00,0x80,0x7d,0xae,0x00,0x78,0x04,0x31,0xdb,0xeb,0x39};
+    const uint8_t nop2[]={0x90,0x90};
+    if(dpcdFn==address+0x1de0e && size>=0x1df90 &&
+       !memcmp(reinterpret_cast<void *>(address+0x1df79),extBranch,sizeof(extBranch))) {
+     patcher.routeBlock(address+0x1df8a,nop2,sizeof(nop2));
+     patcher.clearError();
+     extCapFixed=!memcmp(reinterpret_cast<void *>(address+0x1df8a),nop2,sizeof(nop2));
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPS3ExtCapFixed",extCapFixed);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPS3Ready",ready);
-    SYSLOG("igfx","TGL eDP S3 DP1.2 routes ready=%d",ready);
+    SYSLOG("igfx","TGL eDP S3 DP1.2 routes ready=%d extCapFixed=%d",ready,extCapFixed);
     patcher.clearError();
    }
 
