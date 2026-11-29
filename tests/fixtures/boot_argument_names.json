@@ -115,6 +115,7 @@
     "-display13trace",
     "-n97displaytrace"
   ],
+  "-wex-tgl-edp-keep": [],
   "-wex-tgl-off": [
     "-igfxtgloff"
   ],
@@ -150,6 +151,6 @@
   "-wex-dsi-hdmi-test": [],
   "-wex-dsi-power-test": [],
   "-wex-skip-gputicks": [],
-  "-wex-tgl-edp-keep": [],
-  "-wex-tgl-edp-softsleep": []
+  "-wex-tgl-edp-softsleep": [],
+  "-wex-tgl-edp-s3": []
 }
