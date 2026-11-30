@@ -14943,6 +14943,8 @@ void XE::tglSoftSleepBacklight(void *controller,bool on) {
  const uint32_t want=on ? ((pp&1) ? (pp|4U) : pp) : (pp&~4U);
  if(want!=pp)wrapTGLRegisterWrite(access,0xC7204,want);
  if(on && (pp&1) && tglEDPS3Enabled()) {
+  const auto sc1=read(access,0xC2000);
+  if(sc1!=~0U && !(sc1&1U))wrapTGLRegisterWrite(access,0xC2000,sc1|1U);
   const auto ctl=read(access,0xC8250);
   const auto freq=read(access,0xC8254);
   const auto duty=read(access,0xC8258);
@@ -21388,7 +21390,22 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 	tglObservePath(nullptr, path, 5, true, 0, 0, caller);
 	tglObserveScanout(fb, nullptr, 3, true, 0);
 	if (callbackXE->tglActive && tglEDPS3Enabled() && controller && controller == callbackXE->tglObservationController) {
-		auto acc = *reinterpret_cast<void **>(static_cast<uint8_t *>(controller) + 0xC40);
+		auto acc = *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(controller) + 0xC40);
+		auto base = acc ? *reinterpret_cast<volatile uint8_t **>(acc + 0x50) : nullptr;
+		const auto sz = acc ? *reinterpret_cast<uint32_t *>(acc + 0x60) : 0;
+		if (base && sz >= 0x7000C) {
+			// BSpec 49190 Step 9: TRANS_CONF_A (0x70008) is now enabled & active (0xC0000024)
+			// while DP_TP_CTL_A (0x60540) was left in IDLE (0x80040200). Transition to NORMAL (0x80040300)!
+			auto conf = reinterpret_cast<volatile uint32_t *>(base + 0x70008);
+			auto tp = reinterpret_cast<volatile uint32_t *>(base + 0x60540);
+			auto tpStat = reinterpret_cast<volatile uint32_t *>(base + 0x60544);
+			const auto confV = *conf, tpV = *tp;
+			if (confV != ~0U && (confV & 0x80000000U) && tpV != ~0U && (tpV & 0x80000700U) == 0x80000200U) {
+				for (unsigned w = 0; w < 200 && !(*tpStat & (1U << 25)); ++w) IODelay(10);
+				*tp = (tpV & ~0x700U) | 0x300U;
+				(void)*tp;
+			}
+		}
 		tglEDPS3CapturePipeRegs(acc, "TGLS3EnablePipeRegs", 0, 0);
 		tglProgramPublish();
 	}
