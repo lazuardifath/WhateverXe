@@ -14981,9 +14981,10 @@ uint64_t XE::wrapTGLEnterWake(void *fb) {
   if((edp && tglSoftSleepBacklightOff) || (tglEDPS3Enabled() && ctl && ctl==s->tglObservationController)) {
    tglSoftSleepBacklight(ctl,true);
    if(edp)tglSoftSleepBacklightOff=false;
-   if(tglEDPS3Enabled() && edp && ctl) {
+   if(tglEDPS3Enabled() && ctl && ctl==s->tglObservationController) {
     auto acc=*reinterpret_cast<void **>(static_cast<uint8_t *>(ctl)+0xC40);
     tglEDPS3CapturePipeRegs(acc,"TGLS3EnterWakeRegs",static_cast<uint32_t>(r),0);
+    tglProgramPublish();
    }
   }
  }
@@ -21386,6 +21387,11 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 	FunctionCast(wrapTGLEnablePipe, callbackXE->orgTGLEnablePipe)(controller, fb, path, timing);
 	tglObservePath(nullptr, path, 5, true, 0, 0, caller);
 	tglObserveScanout(fb, nullptr, 3, true, 0);
+	if (callbackXE->tglActive && tglEDPS3Enabled() && controller && controller == callbackXE->tglObservationController) {
+		auto acc = *reinterpret_cast<void **>(static_cast<uint8_t *>(controller) + 0xC40);
+		tglEDPS3CapturePipeRegs(acc, "TGLS3EnablePipeRegs", 0, 0);
+		tglProgramPublish();
+	}
 }
 
 uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
