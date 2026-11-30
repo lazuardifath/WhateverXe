@@ -20248,7 +20248,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		s3Port[0x12] = 0;
 		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140) = 0x10000000U;
 		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140);
-		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x8A010006U;
+		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x0A010006U;
 		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
 	}
 	uint32_t r = 0xE00002BCU;
@@ -20281,14 +20281,17 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		const Step steps[6] {
 			{0, 0, 2}, {0, 1, 2}, {1, 0, 2}, {1, 1, 2}, {2, 0, 2}, {0, 0, 3}
 		};
-		uint32_t sweep[2 + 6 * 4] {6, d0Ret};
+		uint32_t sweep[2 + 6 * 4] {7, d0Ret};
 		for (unsigned i = 0; i < 6 && r != 0; ++i) {
 			resetLink();
 			const uint8_t vs = steps[i].vs, pre = steps[i].pre, pat = steps[i].pat;
 			(void)wrapTGLSignalLevels(port, vs, pre, nullptr);
 			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140) = 0x10000000U;
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140);
-			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x8A010006U;
+			// BSpec 49190 / XELP::SSTProgram::prepare: route DDI A + DP_SST + 4 lanes
+			// with TRANS_DDI_FUNC_ENABLE (bit 31) = 0 during link training, so enablePipe
+			// programs HTOTAL/VTOTAL/M/N first and then performs a clean 0->1 enable edge!
+			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x0A010006U;
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
 			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540) = 0x80040000U;
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
@@ -20331,12 +20334,16 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 			sweep[off + 2] = bestEq[0] | (static_cast<uint32_t>(bestEq[1]) << 8) | (static_cast<uint32_t>(bestEq[2]) << 16) | (static_cast<uint32_t>(bestEq[3]) << 24);
 			sweep[off + 3] = bestEq[4] | (static_cast<uint32_t>(bestEq[5]) << 8);
 			if (locked) {
-				// Leave DP_TP_CTL in IDLE (0x80040200), NOT NORMAL, until LightUpEDP enables TRANS_CONF_A!
+				// BSpec 49190 / native linkTraining + i915 intel_dp_stop_link_train:
+				// send IDLE -> wait MIN_IDLES_SENT -> stop sink training -> switch DP_TP_CTL
+				// to NORMAL (0x80040300) before enablePipe enables TRANS_DDI_FUNC_CTL & TRANS_CONF_A.
 				*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540) = 0x80040200U;
 				(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 				auto tpStat = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60544);
 				for (unsigned w = 0; w < 200 && !(*tpStat & (1U << 25)); ++w) IODelay(10);
 				(void)writeAUX(port, 0x102, &zero, 1);
+				*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540) = 0x80040300U;
+				(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 				IODelay(2000);
 				uint8_t post[28] {};
 				post[0] = 1; post[1] = s3DirectTrain ? 1 : 0; post[2] = savedAssr; post[3] = savedTps3;
