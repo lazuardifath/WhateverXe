@@ -20256,19 +20256,13 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		!(*reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000) & 0x80000000U) &&
 		callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX;
 	auto runS3ZeroGlitchTrainer = [&]() {
-		// BSpec 49190 TGL eDP zero-glitch trainer: ensure DDI A IO power well is ON,
-		// program Combo PHY once before DDI_BUF_CTL, enable TRANS_DDI_FUNC_CTL (bit 31),
-		// keep TX_DW5[31] steady across TPS2 polls, then leave DP_TP_CTL in IDLE (0x80040200)
-		// so LightUpEDP programs timings + enables TRANS_CONF_A before switching to NORMAL.
+		// BSpec 49190 TGL eDP zero-glitch trainer: acquire Combo AUX power well
+		// via native refcounted tglComboAUXReference BEFORE enabling DDI_BUF_CTL_A,
+		// program Combo PHY once, enable TRANS_DDI_FUNC_CTL (bit 31), keep TX_DW5[31]
+		// steady across TPS2 polls, then leave DP_TP_CTL in IDLE (0x80040200) so
+		// LightUpEDP programs timings + enables TRANS_CONF_A before switching to NORMAL.
 		auto writeAUX = FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX);
 		auto readAUX = FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX);
-		auto pwDdi = reinterpret_cast<volatile uint32_t *>(s3Base + 0x45444);
-		const auto pwDdiV = *pwDdi;
-		if (pwDdiV != ~0U && !(pwDdiV & 2U)) {
-			*pwDdi = pwDdiV | 2U;
-			(void)*pwDdi;
-			for (unsigned w = 0; w < 200 && !(*pwDdi & 1U); ++w) IODelay(10);
-		}
 		auto resetLink = [&]() {
 			auto tp = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 			auto buf = reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000);
@@ -20281,11 +20275,13 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 			*func = *func & ~0x80000000U;
 			(void)*func;
 		};
+		resetLink();
+		tglComboAUXReference(port, true);
 		struct Step { uint8_t vs, pre, pat; };
 		const Step steps[6] {
 			{0, 0, 2}, {0, 1, 2}, {1, 0, 2}, {1, 1, 2}, {2, 0, 2}, {0, 0, 3}
 		};
-		uint32_t sweep[2 + 6 * 4] {5, d0Ret};
+		uint32_t sweep[2 + 6 * 4] {6, d0Ret};
 		for (unsigned i = 0; i < 6 && r != 0; ++i) {
 			resetLink();
 			const uint8_t vs = steps[i].vs, pre = steps[i].pre, pat = steps[i].pat;
@@ -20355,6 +20351,10 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 				break;
 			}
 			(void)writeAUX(port, 0x102, &zero, 1);
+		}
+		if (r != 0) {
+			resetLink();
+			tglComboAUXReference(port, false);
 		}
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
 	};
