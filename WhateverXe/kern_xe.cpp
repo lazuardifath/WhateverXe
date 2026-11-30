@@ -20253,7 +20253,6 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	}
 	uint32_t r = 0xE00002BCU;
 	const bool s3DirectTrain = s3Target && request == nullptr && tglS3BootCaptured != 0 &&
-		!(*reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000) & 0x80000000U) &&
 		callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX;
 	auto runS3ZeroGlitchTrainer = [&]() {
 		// BSpec 49190 TGL eDP zero-glitch trainer: acquire Combo AUX power well
