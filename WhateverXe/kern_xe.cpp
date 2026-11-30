@@ -20224,12 +20224,20 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		tglEDPS3ClampPort(port, 3);
 		tglEDPS3CaptureRegs(port, "TGLS3WakePreRegs", 0);
 	}
+	const uint32_t rawRate = s3Target ? *reinterpret_cast<uint32_t *>(s3Port + 0x128) : 0x0AU;
+	const uint32_t rawLanes = s3Target ? *reinterpret_cast<uint32_t *>(s3Port + 0x124) : 4U;
+	const uint8_t trainRate = (rawRate == 0x06U || rawRate == 0x0AU || rawRate == 0x14U) ? static_cast<uint8_t>(rawRate) : 0x0AU;
+	const uint8_t trainLanes = (rawLanes == 1U || rawLanes == 2U || rawLanes == 4U) ? static_cast<uint8_t>(rawLanes) : 4U;
+	const uint32_t widthBits = static_cast<uint32_t>(trainLanes - 1U) << 1;
+	const uint32_t ddiFuncPrep = 0x0A010000U | widthBits;
+	const uint32_t ddiBufOn = 0x80000001U | widthBits;
 	if (s3Target) {
-		// Match GOP boot CL_DW10 (0x00030000 vs S3 reset 0x0003000a/2) and ensure sink is in D0.
+		// Ensure active Combo PHY lanes are powered up in CL_DW10 and sink is in D0.
+		const uint32_t clearCl10 = 2U | ((trainLanes == 4U) ? 0xF0U : (trainLanes == 2U) ? 0x30U : 0x10U);
 		auto cl10 = reinterpret_cast<volatile uint32_t *>(s3Base + 0x162028);
 		const auto cl10v = *cl10;
-		if (cl10v != ~0U && (cl10v & 2U)) {
-			*cl10 = cl10v & ~2U;
+		if (cl10v != ~0U && (cl10v & clearCl10)) {
+			*cl10 = cl10v & ~clearCl10;
 			(void)*cl10;
 		}
 		if (callbackXE->orgTGLWriteAUX) {
@@ -20248,7 +20256,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		s3Port[0x12] = 0;
 		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140) = 0x10000000U;
 		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140);
-		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x0A010006U;
+		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = ddiFuncPrep;
 		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
 	}
 	uint32_t r = 0xE00002BCU;
@@ -20257,9 +20265,8 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	auto runS3ZeroGlitchTrainer = [&]() {
 		// BSpec 49190 TGL eDP zero-glitch trainer: acquire Combo AUX power well
 		// via native refcounted tglComboAUXReference BEFORE enabling DDI_BUF_CTL_A,
-		// program Combo PHY once, enable TRANS_DDI_FUNC_CTL (bit 31), keep TX_DW5[31]
-		// steady across TPS2 polls, then leave DP_TP_CTL in IDLE (0x80040200) so
-		// LightUpEDP programs timings + enables TRANS_CONF_A before switching to NORMAL.
+		// match the port's requested link rate & lane count (1/2/4 lanes), keep TX_DW5[31]
+		// steady across TPS2 polls, then switch DP_TP_CTL IDLE -> NORMAL before enablePipe.
 		auto writeAUX = FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX);
 		auto readAUX = FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX);
 		auto resetLink = [&]() {
@@ -20280,32 +20287,32 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		const Step steps[6] {
 			{0, 0, 2}, {0, 1, 2}, {1, 0, 2}, {1, 1, 2}, {2, 0, 2}, {0, 0, 3}
 		};
-		uint32_t sweep[2 + 6 * 4] {7, d0Ret};
+		uint32_t sweep[2 + 6 * 4] {(8U << 16) | (static_cast<uint32_t>(trainRate) << 8) | trainLanes, d0Ret};
 		for (unsigned i = 0; i < 6 && r != 0; ++i) {
 			resetLink();
 			const uint8_t vs = steps[i].vs, pre = steps[i].pre, pat = steps[i].pat;
 			(void)wrapTGLSignalLevels(port, vs, pre, nullptr);
 			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140) = 0x10000000U;
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140);
-			// BSpec 49190 / XELP::SSTProgram::prepare: route DDI A + DP_SST + 4 lanes
+			// BSpec 49190 / XELP::SSTProgram::prepare: route DDI A + DP_SST + active lanes
 			// with TRANS_DDI_FUNC_ENABLE (bit 31) = 0 during link training, so enablePipe
 			// programs HTOTAL/VTOTAL/M/N first and then performs a clean 0->1 enable edge!
-			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x0A010006U;
+			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = ddiFuncPrep;
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
 			*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540) = 0x80040000U;
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 			auto buf = reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000);
-			*buf = 0x80000007U;
+			*buf = ddiBufOn;
 			(void)*buf;
 			for (unsigned w = 0; w < 200 && (*buf & 0x80U); ++w) IODelay(10);
-			uint8_t linkCfg[2] {0x0A, 0x84}, zero = 0, tps1 = 0x21;
+			uint8_t linkCfg[2] {trainRate, static_cast<uint8_t>(0x80U | trainLanes)}, zero = 0, tps1 = 0x21;
 			const uint8_t ls = static_cast<uint8_t>((vs & 3U) | ((pre & 3U) << 3));
 			uint8_t lanes[4] {ls, ls, ls, ls};
 			(void)writeAUX(port, 0x100, linkCfg, 2);
 			(void)writeAUX(port, 0x10A, &zero, 1);
 			(void)writeAUX(port, 0x107, &zero, 1);
 			(void)writeAUX(port, 0x102, &tps1, 1);
-			(void)writeAUX(port, 0x103, lanes, 4);
+			(void)writeAUX(port, 0x103, lanes, trainLanes);
 			IODelay(1000);
 			uint8_t cr[6] {}, eq[6] {}, bestEq[6] {};
 			(void)readAUX(port, 0x202, cr, 6);
@@ -20314,15 +20321,18 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 			(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 			uint8_t tpsEq = static_cast<uint8_t>(0x20U | pat);
 			(void)writeAUX(port, 0x102, &tpsEq, 1);
-			(void)writeAUX(port, 0x103, lanes, 4);
+			(void)writeAUX(port, 0x103, lanes, trainLanes);
 			bool locked = false;
 			for (unsigned p = 0; p < 4; ++p) {
 				IODelay(1500);
 				memset(eq, 0, sizeof(eq));
 				(void)readAUX(port, 0x202, eq, 6);
-				if (p == 0 || eq[0] > bestEq[0] || eq[1] > bestEq[1] || (eq[2] & 1U))
+				if (p == 0 || eq[0] > bestEq[0] || (trainLanes > 2U && eq[1] > bestEq[1]) || (eq[2] & 1U))
 					memcpy(bestEq, eq, sizeof(eq));
-				if (eq[0] == 0x77 && eq[1] == 0x77 && (eq[2] & 1U)) {
+				const bool laneLock = (trainLanes == 4U) ? (eq[0] == 0x77 && eq[1] == 0x77 && (eq[2] & 1U))
+					: (trainLanes == 2U) ? (eq[0] == 0x77 && (eq[2] & 1U))
+					: ((eq[0] & 0x07U) == 0x07U);
+				if (laneLock) {
 					locked = true;
 					break;
 				}
