@@ -15002,12 +15002,14 @@ static void tglEDPS3CapturePipeRegs(void *access,const char *propName,uint32_t m
  auto base=*reinterpret_cast<volatile uint8_t **>(acc+0x50);
  const auto sz=*reinterpret_cast<uint32_t *>(acc+0x60);
  if(!base || sz<0xC8260)return;
+ const auto pw=*reinterpret_cast<volatile uint32_t *>(base+0x45404);
+ if(pw==~0U || (pw&3U)!=3U)return;
  static const uint32_t regs[] {
   0x60000,0x60004,0x60008,0x6000C,0x60010,0x60014,0x6001C,
   0x60030,0x60034,0x60040,0x60044,
   0x60400,0x60540,0x60544,0x70008,0x70028,0x46140,0x64000,
   0x70180,0x70188,0x70190,0x7019C,
-  0xC2000,0xC2004,0xC7200,0xC7204,0xC8250,0xC8254,0xC8258,0x48400
+  0xC2000,0xC2004,0xC7200,0xC7204,0xC8250,0xC8254,0xC8258
  };
  uint32_t snap[3+arrsize(regs)] {1,meta,extra};
  for(unsigned i=0;i<arrsize(regs);++i)
@@ -20183,14 +20185,22 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
-	uint32_t r = 0xE00002BCU;
-	if (s3Target && callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX) {
+	uint8_t savedTps3 = s3Target ? s3Port[0x12] : 0;
+	uint8_t savedAssr = s3Target ? s3Port[0x118] : 0;
+	if (s3Target) {
+		s3Port[0x118] = 0;
+		s3Port[0x12] = 0;
+		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140) = 0x10000000U;
+		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140);
+		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x8A010006U;
+		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
+	}
+	auto r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+	if (r != 0 && s3Target && callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX) {
 		// BSpec 49190 TGL eDP zero-glitch trainer: program Combo PHY once before
 		// DDI_BUF_CTL, enable TRANS_DDI_FUNC_CTL (bit 31), keep TX_DW5[31] steady
 		// across TPS2 polls, then leave DP_TP_CTL in IDLE (0x80040200) so LightUpDP
 		// programs timings + enables TRANS_CONF_A before switching to NORMAL!
-		s3Port[0x118] = 0;
-		s3Port[0x12] = 0;
 		auto writeAUX = FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX);
 		auto readAUX = FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX);
 		auto resetLink = [&]() {
@@ -20209,7 +20219,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		const Step steps[6] {
 			{0, 0, 2}, {0, 1, 2}, {1, 0, 2}, {1, 1, 2}, {2, 0, 2}, {0, 0, 3}
 		};
-		uint32_t sweep[2 + 6 * 4] {3, d0Ret};
+		uint32_t sweep[2 + 6 * 4] {4, d0Ret};
 		for (unsigned i = 0; i < 6 && r != 0; ++i) {
 			resetLink();
 			const uint8_t vs = steps[i].vs, pre = steps[i].pre, pat = steps[i].pat;
@@ -20270,13 +20280,16 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 			}
 			(void)writeAUX(port, 0x102, &zero, 1);
 		}
-		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
 		if (r != 0) {
-			resetLink();
-			r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+			auto fn = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
+			*fn = *fn & ~0x80000000U;
+			s3Port[0x12] = savedTps3;
+			s3Port[0x118] = savedAssr;
 		}
-	} else {
-		r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
+	} else if (r == 0 && s3Target) {
+		uint32_t sweep[2] {4, 0};
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
 	}
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
@@ -20323,15 +20336,8 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
 	if (port && controller && callbackXE->tglActive && tglEDPS3Enabled()) {
 		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
 		if (cfg && cfg[0] == 0) {
-			uint32_t linkSt = 0xFFFFFFFFU;
-			if (callbackXE->orgTGLReadAUX) {
-				uint8_t st[4] {};
-				const auto ar = FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, 0x202, st, 3);
-				linkSt = ar ? (0xFF000000U | (ar & 0xFFFFFFU)) :
-					(st[0] | (static_cast<uint32_t>(st[1]) << 8) | (static_cast<uint32_t>(st[2]) << 16));
-			}
 			auto acc = *reinterpret_cast<void **>(static_cast<uint8_t *>(controller) + 0xC40);
-			tglEDPS3CapturePipeRegs(acc, "TGLS3LightUpRegs", r, linkSt);
+			tglEDPS3CapturePipeRegs(acc, "TGLS3LightUpRegs", r, 0);
 		}
 	}
 	tglDPCDPublish();
