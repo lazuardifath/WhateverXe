@@ -14973,7 +14973,9 @@ uint64_t XE::wrapTGLExitWake(void *fb) {
  }
  return r;
 }
+static uint32_t tglS3BootCaptured {};
 static void tglEDPS3CapturePipeRegs(void *access,const char *propName,uint32_t meta,uint32_t extra);
+static void tglEDPS3CaptureExtRegs(void *access,const char *propName,uint32_t meta);
 uint64_t XE::wrapTGLEnterWake(void *fb) {
  auto s=callbackXE;
  const auto r=FunctionCast(wrapTGLEnterWake,s->orgTGLEnterWake)(fb);
@@ -14986,6 +14988,7 @@ uint64_t XE::wrapTGLEnterWake(void *fb) {
    if(tglEDPS3Enabled() && ctl && ctl==s->tglObservationController) {
     auto acc=*reinterpret_cast<void **>(static_cast<uint8_t *>(ctl)+0xC40);
     tglEDPS3CapturePipeRegs(acc,"TGLS3EnterWakeRegs",static_cast<uint32_t>(r),0);
+    tglEDPS3CaptureExtRegs(acc,"TGLS3WakeExtRegs",static_cast<uint32_t>(r));
     tglProgramPublish();
    }
   }
@@ -14998,6 +15001,52 @@ uint32_t XE::wrapTGLPanelPowerSoft(void *controller,uint32_t state) {
   return 0;
  }
  return FunctionCast(wrapTGLPanelPowerSoft,callbackXE->orgTGLPanelPowerSoft)(controller,state);
+}
+static const uint32_t tglS3ExtRegList[] {
+ 0x70000,0x70040,0x70008,0x70030,0x7003C,
+ 0x60400,0x60404,0x60410,0x60420,0x60540,0x60544,0x60800,0x60900,
+ 0x64000,0x46140,0x46000,0x46010,0x46070,0x164280,0x164284,0x164288,
+ 0x45400,0x45404,0x45444,0x45454,0x45504,0x45008,0x44FE8,0x45038,0x45270,
+ 0x42000,0x42080,0x420C0,0x44400,0x4440C,0x190010,
+ 0x70180,0x70188,0x7019C,
+ 0xC2000,0xC2014,0xC6204,0xC7200,0xC7204,0xC7208,0xC720C,
+ 0xC8250,0xC8254,0xC8258,0xC8350,0xC8354,0xC8358
+};
+static bool tglEDPS3ReadExtRegs(void *access,uint32_t meta,uint32_t *out,size_t outCount) {
+ if(!access || !out || outCount<6+arrsize(tglS3ExtRegList))return false;
+ auto acc=static_cast<uint8_t *>(access);
+ auto base=*reinterpret_cast<volatile uint8_t **>(acc+0x50);
+ const auto sz=*reinterpret_cast<uint32_t *>(acc+0x60);
+ if(!base || sz<0x164290)return false;
+ const auto pw=*reinterpret_cast<volatile uint32_t *>(base+0x45404);
+ if(pw==~0U || (pw&3U)!=3U)return false;
+ const uint32_t dsl1=*reinterpret_cast<volatile uint32_t *>(base+0x70000);
+ const uint32_t frm1=*reinterpret_cast<volatile uint32_t *>(base+0x70040);
+ IODelay(500);
+ const uint32_t dsl2=*reinterpret_cast<volatile uint32_t *>(base+0x70000);
+ const uint32_t frm2=*reinterpret_cast<volatile uint32_t *>(base+0x70040);
+ out[0]=1; out[1]=meta; out[2]=dsl1; out[3]=dsl2; out[4]=frm1; out[5]=frm2;
+ for(unsigned i=0;i<arrsize(tglS3ExtRegList);++i)
+  out[6+i]=(tglS3ExtRegList[i]+4<=sz) ? *reinterpret_cast<volatile uint32_t *>(base+tglS3ExtRegList[i]) : 0xDEAD0000U;
+ return true;
+}
+static void tglEDPS3CaptureExtRegs(void *access,const char *propName,uint32_t meta) {
+ if(!propName)return;
+ uint32_t snap[6+arrsize(tglS3ExtRegList)] {};
+ if(!tglEDPS3ReadExtRegs(access,meta,snap,arrsize(snap)))return;
+ IORegistryEntry::getRegistryRoot()->setProperty(propName,snap,sizeof(snap));
+}
+static bool tglEDPS3LiveRegsSerialize(void *,void *,OSSerialize *serializer) {
+ auto s=callbackXE;
+ if(!s || !s->tglActive || !s->tglObservationController)return false;
+ auto acc=*reinterpret_cast<void **>(static_cast<uint8_t *>(s->tglObservationController)+0xC40);
+ uint32_t snap[6+arrsize(tglS3ExtRegList)] {};
+ if(!tglEDPS3ReadExtRegs(acc,0,snap,arrsize(snap)))return false;
+ auto data=OSData::withBytes(snap,sizeof(snap));
+ if(!data)return false;
+ const bool ok=data->serialize(serializer);
+ data->release();
+ return ok;
 }
 static void tglEDPS3CapturePipeRegs(void *access,const char *propName,uint32_t meta,uint32_t extra) {
  if(!access || !propName)return;
@@ -15047,17 +15096,17 @@ void XE::tglEDPS3ClampPort(void *port,uint32_t stage) {
  auto p=static_cast<uint8_t *>(port);
  auto config=*reinterpret_cast<uint32_t **>(p+0x548);
  if(!config || config[0]!=0)return;
- static uint32_t bootCaptured {};
- if(!bootCaptured) {
+ if(!tglS3BootCaptured) {
   auto access=*reinterpret_cast<uint8_t **>(p+0x578);
   auto base=access ? *reinterpret_cast<volatile uint8_t **>(access+0x50) : nullptr;
   const auto sz=access ? *reinterpret_cast<uint32_t *>(access+0x60) : 0;
   if(base && sz>=0x164290 &&
      (*reinterpret_cast<volatile uint32_t *>(base+0x64000)&0x80000000U) &&
      (*reinterpret_cast<volatile uint32_t *>(base+0x70008)&0x80000000U)) {
-   if(__sync_bool_compare_and_swap(&bootCaptured,0,1)) {
+   if(__sync_bool_compare_and_swap(&tglS3BootCaptured,0,1)) {
     tglEDPS3CaptureRegs(port,"TGLS3BootRegs",stage);
     tglEDPS3CapturePipeRegs(access,"TGLS3BootPipeRegs",stage,0);
+    tglEDPS3CaptureExtRegs(access,"TGLS3BootExtRegs",stage);
    }
   }
  }
@@ -15451,6 +15500,9 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  }
  if(auto live=OSSerializer::forTarget(nullptr,tglStartOrderSerialize)) {
   IORegistryEntry::getRegistryRoot()->setProperty("TGLStartOrder",live);live->release();
+ }
+ if(tglEDPS3Enabled())if(auto live=OSSerializer::forTarget(nullptr,tglEDPS3LiveRegsSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLS3LiveRegs",live);live->release();
  }
 
 	that->setProperty("TGLStartEntered", true);
@@ -20198,14 +20250,24 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x8A010006U;
 		(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
 	}
-	auto r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
-	if (r != 0 && s3Target && callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX) {
-		// BSpec 49190 TGL eDP zero-glitch trainer: program Combo PHY once before
-		// DDI_BUF_CTL, enable TRANS_DDI_FUNC_CTL (bit 31), keep TX_DW5[31] steady
-		// across TPS2 polls, then leave DP_TP_CTL in IDLE (0x80040200) so LightUpDP
-		// programs timings + enables TRANS_CONF_A before switching to NORMAL!
+	uint32_t r = 0xE00002BCU;
+	const bool s3DirectTrain = s3Target && request == nullptr && tglS3BootCaptured != 0 &&
+		!(*reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000) & 0x80000000U) &&
+		callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX;
+	auto runS3ZeroGlitchTrainer = [&]() {
+		// BSpec 49190 TGL eDP zero-glitch trainer: ensure DDI A IO power well is ON,
+		// program Combo PHY once before DDI_BUF_CTL, enable TRANS_DDI_FUNC_CTL (bit 31),
+		// keep TX_DW5[31] steady across TPS2 polls, then leave DP_TP_CTL in IDLE (0x80040200)
+		// so LightUpEDP programs timings + enables TRANS_CONF_A before switching to NORMAL.
 		auto writeAUX = FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX);
 		auto readAUX = FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX);
+		auto pwDdi = reinterpret_cast<volatile uint32_t *>(s3Base + 0x45444);
+		const auto pwDdiV = *pwDdi;
+		if (pwDdiV != ~0U && !(pwDdiV & 2U)) {
+			*pwDdi = pwDdiV | 2U;
+			(void)*pwDdi;
+			for (unsigned w = 0; w < 200 && !(*pwDdi & 1U); ++w) IODelay(10);
+		}
 		auto resetLink = [&]() {
 			auto tp = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 			auto buf = reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000);
@@ -20222,7 +20284,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		const Step steps[6] {
 			{0, 0, 2}, {0, 1, 2}, {1, 0, 2}, {1, 1, 2}, {2, 0, 2}, {0, 0, 3}
 		};
-		uint32_t sweep[2 + 6 * 4] {4, d0Ret};
+		uint32_t sweep[2 + 6 * 4] {5, d0Ret};
 		for (unsigned i = 0; i < 6 && r != 0; ++i) {
 			resetLink();
 			const uint8_t vs = steps[i].vs, pre = steps[i].pre, pat = steps[i].pat;
@@ -20272,27 +20334,48 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 			sweep[off + 2] = bestEq[0] | (static_cast<uint32_t>(bestEq[1]) << 8) | (static_cast<uint32_t>(bestEq[2]) << 16) | (static_cast<uint32_t>(bestEq[3]) << 24);
 			sweep[off + 3] = bestEq[4] | (static_cast<uint32_t>(bestEq[5]) << 8);
 			if (locked) {
-				// Leave DP_TP_CTL in IDLE (0x80040200), NOT NORMAL, until LightUpDP enables TRANS_CONF_A!
+				// Leave DP_TP_CTL in IDLE (0x80040200), NOT NORMAL, until LightUpEDP enables TRANS_CONF_A!
 				*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540) = 0x80040200U;
 				(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
 				auto tpStat = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60544);
 				for (unsigned w = 0; w < 200 && !(*tpStat & (1U << 25)); ++w) IODelay(10);
 				(void)writeAUX(port, 0x102, &zero, 1);
+				IODelay(2000);
+				uint8_t post[28] {};
+				post[0] = 1; post[1] = s3DirectTrain ? 1 : 0; post[2] = savedAssr; post[3] = savedTps3;
+				(void)readAUX(port, 0x202, post + 4, 6);
+				(void)readAUX(port, 0x210, post + 10, 8);
+				(void)readAUX(port, 0x700, post + 18, 4);
+				(void)readAUX(port, 0x720, post + 22, 4);
+				(void)readAUX(port, 0x10A, post + 26, 1);
+				(void)readAUX(port, 0x600, post + 27, 1);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLS3PostTrainDPCD", post, sizeof(post));
 				r = 0;
 				break;
 			}
 			(void)writeAUX(port, 0x102, &zero, 1);
 		}
-		if (r != 0) {
-			auto fn = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
-			*fn = *fn & ~0x80000000U;
-			s3Port[0x12] = savedTps3;
-			s3Port[0x118] = savedAssr;
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
+	};
+	if (s3DirectTrain) {
+		// Run zero-glitch trainer FIRST on S3 wake so donor linkTraining never fails
+		// and never sends CallBackAGDC(TrainingError) to AGDP!
+		runS3ZeroGlitchTrainer();
+	}
+	if (r != 0) {
+		r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+		if (r != 0 && s3Target && !s3DirectTrain && callbackXE->orgTGLWriteAUX && callbackXE->orgTGLReadAUX) {
+			runS3ZeroGlitchTrainer();
+		} else if (r == 0 && s3Target && !s3DirectTrain) {
+			uint32_t sweep[2] {5, 0};
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
 		}
-		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
-	} else if (r == 0 && s3Target) {
-		uint32_t sweep[2] {4, 0};
-		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3Sweep", sweep, sizeof(sweep));
+	}
+	if (r != 0 && s3Target) {
+		auto fn = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
+		*fn = *fn & ~0x80000000U;
+		s3Port[0x12] = savedTps3;
+		s3Port[0x118] = savedAssr;
 	}
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
@@ -21407,6 +21490,7 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 			}
 		}
 		tglEDPS3CapturePipeRegs(acc, "TGLS3EnablePipeRegs", 0, 0);
+		tglEDPS3CaptureExtRegs(acc, "TGLS3EnableExtRegs", 0);
 		tglProgramPublish();
 	}
 }
