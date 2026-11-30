@@ -15030,19 +15030,20 @@ static bool tglEDPS3ReadExtRegs(void *access,uint32_t meta,uint32_t *out,size_t 
   out[6+i]=(tglS3ExtRegList[i]+4<=sz) ? *reinterpret_cast<volatile uint32_t *>(base+tglS3ExtRegList[i]) : 0xDEAD0000U;
  return true;
 }
+static void *tglS3LiveAccess {};
 static void tglEDPS3CaptureExtRegs(void *access,const char *propName,uint32_t meta) {
+ if(access)__atomic_store_n(&tglS3LiveAccess,access,__ATOMIC_RELEASE);
  if(!propName)return;
  uint32_t snap[6+arrsize(tglS3ExtRegList)] {};
  if(!tglEDPS3ReadExtRegs(access,meta,snap,arrsize(snap)))return;
  IORegistryEntry::getRegistryRoot()->setProperty(propName,snap,sizeof(snap));
 }
 static bool tglEDPS3LiveRegsSerialize(void *,void *,OSSerialize *serializer) {
- auto s=callbackXE;
- if(!s || !s->tglActive || !s->tglObservationController)return false;
- auto acc=*reinterpret_cast<void **>(static_cast<uint8_t *>(s->tglObservationController)+0xC40);
+ auto acc=__atomic_load_n(&tglS3LiveAccess,__ATOMIC_ACQUIRE);
+ if(!acc)return false;
  uint32_t snap[6+arrsize(tglS3ExtRegList)] {};
  if(!tglEDPS3ReadExtRegs(acc,0,snap,arrsize(snap)))return false;
- auto data=OSData::withBytes(snap,sizeof(snap));
+ auto data=OSData::withBytes(snap,static_cast<unsigned int>(sizeof(snap)));
  if(!data)return false;
  const bool ok=data->serialize(serializer);
  data->release();
