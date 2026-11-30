@@ -15048,8 +15048,8 @@ void XE::tglEDPS3ClampPort(void *port,uint32_t stage) {
    p[0x55A]=maxRate;
   }
  }
- // Match Linux intel_dp_training_pattern / GOP: use TPS2 at RBR/HBR (<=0x0A), reserve TPS3 for HBR2+.
- if(curRate>0 && curRate<=0x0A && p[0x12]!=0)p[0x12]=0;
+ // Preserve panel's native TPS3 capability (DPCD[0x0002] bit 6); wrapTGLPortTraining
+ // tests TPS3/TPS2, ASSR, and TRANS_DDI_FUNC_ENABLE on S3 wake if needed.
  static uint32_t count {};
  const uint32_t c=__sync_add_and_fetch(&count,1);
  uint32_t rec[16] {1,c,stage,dpRev,maxRate,maxLanes,
@@ -20129,15 +20129,84 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		}
 	}
  tglAUXRecord(port,10,false,0,0,0);
-	if (port && callbackXE->tglActive && tglEDPS3Enabled()) {
+	const bool s3EDP = port && callbackXE->tglActive && tglEDPS3Enabled();
+	uint8_t *s3Port = s3EDP ? static_cast<uint8_t *>(port) : nullptr;
+	uint32_t *s3Cfg = s3Port ? *reinterpret_cast<uint32_t **>(s3Port + 0x548) : nullptr;
+	uint8_t *s3Acc = s3Port ? *reinterpret_cast<uint8_t **>(s3Port + 0x578) : nullptr;
+	volatile uint8_t *s3Base = s3Acc ? *reinterpret_cast<volatile uint8_t **>(s3Acc + 0x50) : nullptr;
+	const uint32_t s3Size = s3Acc ? *reinterpret_cast<uint32_t *>(s3Acc + 0x60) : 0;
+	const bool s3Target = s3EDP && s3Cfg && s3Cfg[0] == 0 && s3Base && s3Size >= 0x164290;
+	uint32_t d0Ret = 0xFFFFFFFFU;
+	if (s3EDP) {
 		tglEDPS3ClampPort(port, 3);
 		tglEDPS3CaptureRegs(port, "TGLS3WakePreRegs", 0);
+	}
+	if (s3Target) {
+		// Match GOP boot CL_DW10 (0x00030000 vs S3 reset 0x0003000a/2) and ensure sink is in D0.
+		auto cl10 = reinterpret_cast<volatile uint32_t *>(s3Base + 0x162028);
+		const auto cl10v = *cl10;
+		if (cl10v != ~0U && (cl10v & 2U)) {
+			*cl10 = cl10v & ~2U;
+			(void)*cl10;
+		}
+		if (callbackXE->orgTGLWriteAUX) {
+			uint8_t d0 = 1;
+			d0Ret = FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, 0x600, &d0, 1);
+		}
 	}
 	SYSLOG("igfx", "TGL330 port-training enter");
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
-	const auto r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+	auto r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+	if (r != 0 && s3Target) {
+		const uint8_t savedTps3 = s3Port[0x12];
+		const uint8_t savedAssr = s3Port[0x118];
+		uint32_t tryRec[8] {1, d0Ret, 0, r, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU};
+		auto resetLink = [&]() {
+			auto tp = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60540);
+			auto buf = reinterpret_cast<volatile uint32_t *>(s3Base + 0x64000);
+			auto func = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
+			*tp = *tp & ~0x80000000U;
+			(void)*tp;
+			*buf = *buf & ~0x80000000U;
+			(void)*buf;
+			for (unsigned w = 0; w < 200 && !(*buf & 0x80U); ++w) IODelay(10);
+			*func = *func & ~0x80000000U;
+			(void)*func;
+		};
+		struct Plan { uint8_t assr, tps3, enableFunc; };
+		const Plan plans[4] {
+			{0, savedTps3, 0}, // Attempt 2: ASSR=0 (GOP) + native TPS3
+			{0, 0,         0}, // Attempt 3: ASSR=0 (GOP) + TPS2
+			{0, 0,         1}, // Attempt 4: TRANS_DDI_FUNC_ENABLE=1 (BSpec 49190 7.b) + ASSR=0 + TPS2
+			{0, savedTps3, 1}  // Attempt 5: TRANS_DDI_FUNC_ENABLE=1 (BSpec 49190 7.b) + ASSR=0 + TPS3
+		};
+		for (unsigned i = 0; i < 4 && r != 0; ++i) {
+			resetLink();
+			s3Port[0x118] = plans[i].assr;
+			s3Port[0x12] = plans[i].tps3;
+			if (plans[i].enableFunc) {
+				*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140) = 0x10000000U;
+				(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x46140);
+				*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400) = 0x8A010006U;
+				(void)*reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
+			}
+			r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+			tryRec[4 + i] = r;
+			if (r == 0) tryRec[2] = i + 2;
+		}
+		if (r != 0) {
+			auto fn = reinterpret_cast<volatile uint32_t *>(s3Base + 0x60400);
+			*fn = *fn & ~0x80000000U;
+			s3Port[0x12] = savedTps3;
+			s3Port[0x118] = savedAssr;
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3TryResults", tryRec, sizeof(tryRec));
+	} else if (r == 0 && s3Target) {
+		uint32_t tryRec[8] {1, d0Ret, 1, 0, 0, 0, 0, 0};
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLS3TryResults", tryRec, sizeof(tryRec));
+	}
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
